@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=Edge">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Presentation Timer</title>
+<!-- Office.js is required for PowerPoint to host the page as an add-in -->
+<script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+<style>
+  /* ---- Look and feel: change these to match your deck ---- */
+  :root {
+    --panel:    #17233B;  /* background of the clock */
+    --ink:      #EAF0FF;  /* digits and button text */
+    --muted:    #8C9BBF;  /* status text */
+    --rule:     #2E3E62;  /* borders, empty progress bar */
+    --signal:   #F2A541;  /* flash colour 1 + progress bar */
+    --signal-2: #E5484D;  /* flash colour 2 */
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--panel);
+    color: var(--ink);
+    font-family: "Segoe UI Variable Display", "Segoe UI", "SF Pro Display", -apple-system,
+                 "Helvetica Neue", Arial, sans-serif;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  .face {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #time {
+    font-size: min(19vw, 58vh);
+    font-weight: 300;
+    line-height: 1;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum";
+    white-space: nowrap;
+  }
+  #time .sep { opacity: 0.5; padding: 0 0.02em; }
+
+  /* Fills up across each 6-minute block, so you can see the next flash coming */
+  .progress { height: max(3px, 1.4vh); background: var(--rule); }
+  .progress i { display: block; height: 100%; width: 0; background: var(--signal); }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: min(1.6vw, 10px);
+    padding: min(2.4vh, 10px) min(3vw, 14px);
+    transition: opacity 0.3s;
+  }
+  /* While running, the buttons fade so the clock is the focus; hover to bring them back */
+  body.running .controls { opacity: 0.2; }
+  body.running .controls:hover,
+  body.running .controls:focus-within { opacity: 1; }
+
+  #status {
+    margin-right: auto;
+    font-size: clamp(10px, 3.2vw, 14px);
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  button {
+    font: inherit;
+    font-size: clamp(11px, 3.4vw, 15px);
+    padding: 0.35em 0.95em;
+    border-radius: 999px;
+    border: 1px solid var(--rule);
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+  }
+  button.primary { background: var(--ink); color: var(--panel); border-color: var(--ink); font-weight: 600; }
+  button:disabled { opacity: 0.35; cursor: default; }
+  button:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+  button.quiet { border-color: transparent; color: var(--muted); padding-left: 0.4em; padding-right: 0.4em; }
+
+  /* ---- The six-minute flash ---- */
+  body.flashing { animation: flash 0.9s linear infinite; }
+  body.flashing .progress i { background: var(--panel); }
+  @keyframes flash {
+    0%, 49.9%  { background: var(--signal);   color: var(--panel); }
+    50%, 100%  { background: var(--signal-2); color: #FFFFFF; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    body.flashing { animation: none; background: var(--signal); color: var(--panel); }
+  }
+</style>
+</head>
+<body>
+  <div class="face">
+    <div id="time" aria-live="off"><span id="hh">00</span><span class="sep">:</span><span id="mm">00</span><span class="sep">:</span><span id="ss">00</span></div>
+  </div>
+  <div class="progress" aria-hidden="true"><i id="bar"></i></div>
+  <div class="controls">
+    <span id="status">Flashes every 6 minutes</span>
+    <button id="start" class="primary" type="button">Start</button>
+    <button id="stop" type="button">Stop</button>
+    <button id="reset" type="button">Reset</button>
+    <button id="test" class="quiet" type="button" title="Preview the flash">Test flash</button>
+  </div>
+
+<script>
+(function () {
+  // ---- Settings ----
+  var FLASH_EVERY_MINUTES = 6;   // how often to flash
+  var FLASH_SECONDS       = 5;   // how long each flash lasts
+
+  var INTERVAL_MS = FLASH_EVERY_MINUTES * 60 * 1000;
+  var STORAGE_KEY = "presentationTimer.v1";
+
+  // Time is measured from the system clock (not by counting ticks), so it never drifts.
+  // State is saved so the timer keeps going if you leave the slide and come back,
+  // and stays in sync if the clock is placed on several slides.
+  var state = { running: false, startedAt: 0, banked: 0 };
+  var lastMark = 0;
+  var flashTimer = null;
+
+  var el = function (id) { return document.getElementById(id); };
+  var hh = el("hh"), mm = el("mm"), ss = el("ss"), bar = el("bar"), statusEl = el("status");
+  var startBtn = el("start"), stopBtn = el("stop"), resetBtn = el("reset"), testBtn = el("test");
+
+  function load() {
+    try {
+      var saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
+      if (saved && typeof saved.banked === "number") state = saved;
+    } catch (e) { /* storage unavailable: run without persistence */ }
+  }
+  function save() {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+  }
+
+  function elapsed() {
+    return state.banked + (state.running ? Math.max(0, Date.now() - state.startedAt) : 0);
+  }
+  function pad(n) { return n < 10 ? "0" + n : String(n); }
+  function parts(ms) {
+    var t = Math.floor(ms / 1000);
+    return [pad(Math.floor(t / 3600)), pad(Math.floor((t % 3600) / 60)), pad(t % 60)];
+  }
+  function short(ms) {
+    var p = parts(ms);
+    return (p[0] !== "00" ? p[0] + ":" : "") + p[1] + ":" + p[2];
+  }
+
+  function flash() {
+    document.body.classList.add("flashing");
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(stopFlash, FLASH_SECONDS * 1000);
+  }
+  function stopFlash() {
+    clearTimeout(flashTimer);
+    document.body.classList.remove("flashing");
+  }
+
+  function render() {
+    var ms = elapsed();
+    var p = parts(ms);
+    if (hh.textContent !== p[0]) hh.textContent = p[0];
+    if (mm.textContent !== p[1]) mm.textContent = p[1];
+    if (ss.textContent !== p[2]) ss.textContent = p[2];
+
+    var mark = Math.floor(ms / INTERVAL_MS);
+    if (state.running && mark > lastMark) flash();
+    lastMark = mark;
+
+    bar.style.width = ((ms % INTERVAL_MS) / INTERVAL_MS * 100) + "%";
+
+    if (state.running)      statusEl.textContent = "Next flash at " + short((mark + 1) * INTERVAL_MS);
+    else if (ms > 0)        statusEl.textContent = "Stopped";
+    else                    statusEl.textContent = "Flashes every " + FLASH_EVERY_MINUTES + " minutes";
+  }
+
+  function updateButtons() {
+    var ms = elapsed();
+    startBtn.textContent = (!state.running && ms > 0) ? "Resume" : "Start";
+    startBtn.disabled = state.running;
+    stopBtn.disabled = !state.running;
+    resetBtn.disabled = !state.running && ms === 0;
+    document.body.classList.toggle("running", state.running);
+  }
+
+  startBtn.addEventListener("click", function () {
+    if (state.running) return;
+    state.running = true;
+    state.startedAt = Date.now();
+    save(); updateButtons(); render();
+  });
+  stopBtn.addEventListener("click", function () {
+    if (!state.running) return;
+    state.banked = elapsed();
+    state.running = false;
+    stopFlash();
+    save(); updateButtons(); render();
+  });
+  resetBtn.addEventListener("click", function () {
+    state = { running: false, startedAt: 0, banked: 0 };
+    lastMark = 0;
+    stopFlash();
+    save(); updateButtons(); render();
+  });
+  testBtn.addEventListener("click", flash);
+
+  // Keep copies of the clock on other slides in step
+  window.addEventListener("storage", function (e) {
+    if (e.key !== STORAGE_KEY) return;
+    load();
+    lastMark = Math.floor(elapsed() / INTERVAL_MS);
+    updateButtons(); render();
+  });
+
+  function init() {
+    load();
+    lastMark = Math.floor(elapsed() / INTERVAL_MS);  // no surprise flash on reload
+    updateButtons();
+    render();
+    setInterval(render, 200);
+  }
+
+  init();
+  if (window.Office && Office.onReady) Office.onReady(function () {});
+})();
+</script>
+</body>
+</html>
